@@ -1,5 +1,8 @@
 """Private staging fee API. No production or local-device data migration."""
 import re
+import hashlib
+import json
+from zoneinfo import ZoneInfo
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
@@ -51,7 +54,7 @@ def isadmin(u): return u.get('role')=='super_admin'
 def canstudent(u,s): return isadmin(u) or (u.get('teacher') is True and u.get('division')==s.get('division'))
 def due(s,k): return s['fees'].get(k,0)-sum(p['amount'] for p in s['payments'] if p['fee']==k)-sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
 def now(): return datetime.now(timezone.utc).isoformat()
-def today(): return date.today().isoformat()
+def today(): return datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
 def public_amounts(rows): return [dict(r,amount=r['amount']/100) for r in rows]
 def config_default(): return {'years':{'2026-27':DEFAULT.copy()},'dueDay':1}
 def cash_default(): return {'balance':0,'reserved':0,'bank':0,'spent':0}
@@ -91,7 +94,7 @@ def install(app,database,collection,authenticated):
             for s in staff:
                 if isadmin(u) or u.get('officer') or s['id']==username:
                     b=getcash(db,t,s['id'])
-                    cash[s['id']]={k:v/100 for k,v in b.items()}
+                    cash[s['id']]={k:v/100 for k,v in b.items() if isadmin(u) or k in ('balance','reserved')}
             tq=collection(db,'fee_transfers')
             if isadmin(u):
                 tr=[s.to_dict() for s in tq.stream(transaction=t)]
@@ -113,17 +116,22 @@ def install(app,database,collection,authenticated):
     def command(c:Command,identity=Depends(authenticated)):
         username,u=identity
         db=database(); a=c.data; op=c.op; key=c.key
+        # Limit command payloads and reject non-finite JSON before any writes.
+        try: encoded=json.dumps(a,ensure_ascii=False,allow_nan=False)
+        except (ValueError,TypeError): fail('Invalid command data')
+        require(len(encoded.encode('utf-8'))<=100000,'Command too large',413)
         # Every operation uses an idempotency record. All monetary checks and
         # updates occur in one transaction; clients cannot set ledger state.
         @firestore.transactional
         def run(t):
-            marker=ref(db,'commands',username+'-'+key)
-            prior=marker.get(transaction=t).to_dict()
-            if prior:
-                require(prior.get('op')==op and prior.get('input')==a,'Request key already used',409)
-                return prior['result']
+            marker=ref(db,'commands',hashlib.sha256((username+'|'+key).encode()).hexdigest())
+            fingerprint=hashlib.sha256(json.dumps(a,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
             current=get(staffref(db,username),t)
             require(current.get('active') and current.get('session_version',0)==u.get('session_version',0))
+            prior=marker.get(transaction=t).to_dict()
+            if prior:
+                require(prior.get('op')==op and prior.get('fingerprint')==fingerprint,'Request key already used',409)
+                return prior['result']
             result={'ok':True}
             writes=[]
             def put(r,v): writes.append((r,v,False))
@@ -144,7 +152,6 @@ def install(app,database,collection,authenticated):
                     require(isinstance(v,dict),'Invalid student',400)
                     ad=txt(v.get('adno'),40); unique=ad.casefold()
                     require(unique not in seen,'Duplicate admission number',409); seen.add(unique)
-                    import hashlib
                     ar=ref(db,'admissions',hashlib.sha256((y+'|'+unique).encode()).hexdigest())
                     require(not ar.get(transaction=t).exists,'Admission number already exists',409)
                     plan=v.get('plan')
@@ -171,7 +178,7 @@ def install(app,database,collection,authenticated):
             elif op=='request_transfer':
                 require(not isadmin(current))
                 target=ident(a.get('to')); dest=get(staffref(db,target),t)
-                require(target!=username and dest.get('active') and (target==ADMIN or (dest.get('officer') and not current.get('officer'))),'Invalid cash recipient',400)
+                require(target!=username and dest.get('active') and ((target==ADMIN and isadmin(dest)) or (dest.get('officer') and not current.get('officer'))),'Invalid cash recipient',400)
                 n=cents(a.get('amount')); b=getcash(db,t,username)
                 require(n<=b['balance']-b['reserved'],'Insufficient unreserved cash',409)
                 y=yr(a.get('year')); require(y in cfg(db,t)['years'],'Unknown year',400)
@@ -222,6 +229,6 @@ def install(app,database,collection,authenticated):
             for r,v,new in writes:
                 if new:t.create(r,v)
                 else:t.set(r,v)
-            t.create(marker,{'op':op,'input':a,'result':result,'createdAt':now()})
+            t.create(marker,{'op':op,'fingerprint':fingerprint,'result':result,'createdAt':now()})
             return result
         return run(db.transaction())
