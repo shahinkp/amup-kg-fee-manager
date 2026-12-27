@@ -1,0 +1,35 @@
+name: Cloud pilot checks
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'main.py'
+      - 'fee_api.py'
+      - 'cloud.html'
+      - 'portal.html'
+      - 'Dockerfile'
+      - 'requirements.txt'
+      - 'tests/**'
+      - '.github/workflows/cloud-pilot-checks.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt httpx
+      - run: python -m compileall -q main.py fee_api.py tests
+      - run: python -m unittest discover -s tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check inline browser scripts
+        run: |
+          node -e "const fs=require('fs'); for (const name of ['cloud.html','portal.html']) { const html=fs.readFileSync(name,'utf8'); for (const m of html.matchAll(/<script>([\\s\\S]*?)<\\/script>/g)) new Function(m[1]); console.log(name+' parsed'); }"
+      - run: docker build -t amup-cloud-pilot .
