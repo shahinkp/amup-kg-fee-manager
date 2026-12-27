@@ -88,7 +88,7 @@ async def guard(request: Request, call_next):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Referrer-Policy'] = 'no-referrer'
-    response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    response.headers['Content-Security-Policy'] = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     return response
 
 
@@ -233,3 +233,11 @@ def create_staff(data: StaffCreate, identity=Depends(super_admin)):
     except AlreadyExists:
         raise HTTPException(409,'Username already exists')
     return public_user(username,record)
+
+
+from fee_api import install as install_fee_api
+install_fee_api(app,database,collection,authenticated)
+
+@app.get('/cloud', response_class=HTMLResponse)
+def cloud_screen(identity=Depends(authenticated)):
+    return Path(__file__).with_name('cloud.html').read_text(encoding='utf-8')
