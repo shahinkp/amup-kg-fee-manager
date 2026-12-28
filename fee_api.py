@@ -294,8 +294,28 @@ def install(app,database,collection,authenticated):
                 teacher['division']=name
                 teacher['session_version']=teacher.get('session_version',0)+1
                 put(tr,teacher)
+            elif op=='withdraw_student':
+                require(isadmin(current)); r,s=student()
+                require(s.get('status','Active')!='Withdrawn','Student already withdrawn',409)
+                left=day(a.get('date'))
+                require(s['join']<=left<=today(),'Invalid withdrawal date',400)
+                reason=txt(a.get('reason'),300)
+                start=int(s['year'][:4]); dt=date.fromisoformat(left)
+                cutoff=(dt.year-start)*12+dt.month-6
+                # Retain charges already paid or waived, including advance payments.
+                # Only uncollected future monthly charges are discontinued.
+                adjustments={}
+                for i,k in enumerate(MONTHS):
+                    if i>cutoff and k in s['fees']:
+                        old=s['fees'][k]
+                        settled=sum(p['amount'] for p in s['payments'] if p['fee']==k)+sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
+                        s['fees'][k]=min(old,settled)
+                        if old>s['fees'][k]: adjustments[k]=old-s['fees'][k]
+                s.update(status='Withdrawn',withdrawal_date=left,withdrawal_reason=reason,withdrawn_by=username,withdrawn_at=now(),withdrawal_adjustments=adjustments)
+                put(r,s)
             elif op=='transfer_student':
                 require(isadmin(current)); r,s=student()
+                require(s.get('status','Active')!='Withdrawn','Student withdrawn',409)
                 conf,catalog=division_catalog(db,t)
                 name=division_name(a.get('division'))
                 require(name in catalog.get(s['year'],[]),'Unknown division',400)
