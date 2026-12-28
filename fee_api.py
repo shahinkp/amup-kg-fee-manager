@@ -160,7 +160,7 @@ def install(app,database,collection,authenticated):
             for doc in eq.stream(transaction=t):
                 e=doc.to_dict()
                 # Staff retain access to their own enquiry receipts for reconciliation.
-                enquiries.append(dict(e,advances=public_amounts(e['advances'])))
+                enquiries.append(dict(e,advances=public_amounts(e['advances']),refunds=public_amounts(e.get('refunds',[]))))
             return {'enquiries':enquiries,'admissionDuty':duty_active(u),'admissionDutyYear':u.get('admission_duty_year'),'divisions':catalog,'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
         return read(db.transaction(read_only=True))
 
@@ -202,6 +202,30 @@ def install(app,database,collection,authenticated):
                 require(not birth or birth<=today(),'Invalid birth date',400)
                 e={'id':eid,'year':y,'name':txt(a.get('name'),100),'dob':birth,'parent':txt(a.get('parent'),100),'phone':txt(a.get('phone'),30),'address':txt(a.get('address',''),300,False),'class':txt(a.get('class'),40).upper(),'remarks':txt(a.get('remarks',''),300,False),'date':today(),'created_by':username,'status':'Enquiry','advances':[],'createdAt':now()}
                 create(ref(db,'enquiries',eid),e);result['id']=eid
+            elif op in ('refund_enquiry','cancel_enquiry'):
+                require(isadmin(current),'Only Super Admin can refund or cancel enquiries')
+                r=ref(db,'enquiries',a.get('id')); e=get(r,t)
+                require(e['status'] in ('Enquiry','Booked','Refund pending'),'Enquiry cannot be refunded or cancelled',409)
+                remaining=sum(p['amount'] for p in e['advances'])-sum(p['amount'] for p in e.get('refunds',[]))
+                reason=txt(a.get('reason'),300)
+                if op=='cancel_enquiry':
+                    e.update(status='Refund pending' if remaining else 'Cancelled',cancel_reason=reason,cancelled_by=username,cancelled_at=now())
+                    put(r,e)
+                else:
+                    require(e['status']=='Refund pending','Cancel booking before recording refund',409)
+                    n=cents(a.get('amount'));require(n<=remaining,'Refund exceeds unreturned advance',409)
+                    mode=a.get('mode');require(mode in ('Cash','Bank','UPI'),'Invalid refund mode',400)
+                    owner=ident(a.get('paid_by',ADMIN)); custodian=get(staffref(db,owner),t)
+                    require(custodian.get('active'),'Choose active cash custodian',400)
+                    require(mode=='Cash' or owner==ADMIN,'Bank or UPI refund must use school account',400)
+                    b=getcash(db,t,owner);nc,nb=net_funds(b) if owner==ADMIN else (b['balance']-b['reserved'],b['bank'])
+                    require(n<=(nc if mode=='Cash' else nb),'Insufficient funds; complete cash handover first if necessary',409)
+                    # Refund reverses the collection, not an operating expense.
+                    b['balance' if mode=='Cash' else 'bank']-=n
+                    rid='RF-'+e['year']+'-'+uuid4().hex[:16]
+                    e.setdefault('refunds',[]).append({'id':uuid4().hex,'rid':rid,'amount':n,'mode':mode,'paid_by':owner,'by':username,'date':today(),'recordedAt':now(),'reason':reason,'reference':txt(a.get('reference',''),120,False)})
+                    e['status']='Refunded' if n==remaining else 'Refund pending'
+                    put(ref(db,'cash',owner),b);put(r,e);result['rid']=rid
             elif op in ('enquiry_advance','convert_enquiry'):
                 r=ref(db,'enquiries',a.get('id')); e=get(r,t)
                 require(isadmin(current) or (duty_active(current) and e['created_by']==username and e['year']==current.get('admission_duty_year')))
