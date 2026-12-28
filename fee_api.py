@@ -57,7 +57,18 @@ def now(): return datetime.now(timezone.utc).isoformat()
 def today(): return datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
 def public_amounts(rows): return [dict(r,amount=r['amount']/100) for r in rows]
 def config_default(): return {'years':{'2026-27':DEFAULT.copy()},'dueDay':1}
-def cash_default(): return {'balance':0,'reserved':0,'bank':0,'spent':0}
+def cash_default(): return {'balance':0,'reserved':0,'bank':0,'spent':0,'cash_spent':0,'bank_spent':0}
+
+def expense_split(b):
+    # Legacy expenses did not record a payment mode. Allocate cash first;
+    # preserve the original aggregate expense total and identify the assumption.
+    legacy=b.get('spent',0)-b.get('cash_spent',0)-b.get('bank_spent',0)
+    cash_legacy=min(max(0,legacy),max(0,b['balance']-b.get('cash_spent',0)))
+    return b.get('cash_spent',0)+cash_legacy,b.get('bank_spent',0)+legacy-cash_legacy
+
+def net_funds(b):
+    cash_spent,bank_spent=expense_split(b)
+    return b['balance']-cash_spent,b['bank']-bank_spent
 
 class Command(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -95,6 +106,12 @@ def install(app,database,collection,authenticated):
                 if isadmin(u) or u.get('officer') or s['id']==username:
                     b=getcash(db,t,s['id'])
                     cash[s['id']]={k:v/100 for k,v in b.items() if isadmin(u) or k in ('balance','reserved')}
+                    if s['id']==ADMIN:
+                        nc,nb=net_funds(b)
+                        cash[s['id']]['balance']=nc/100
+                        if isadmin(u):
+                            cash[s['id']]['bank']=nb/100
+                            cash[s['id']]['legacy_expenses']=(b.get('spent',0)-b.get('cash_spent',0)-b.get('bank_spent',0))/100
             tq=collection(db,'fee_transfers')
             if isadmin(u):
                 tr=[s.to_dict() for s in tq.stream(transaction=t)]
@@ -211,9 +228,13 @@ def install(app,database,collection,authenticated):
             elif op=='expense':
                 require(isadmin(current)); y=yr(a.get('year'));require(y in cfg(db,t)['years'],'Unknown year',400)
                 n=cents(a.get('amount'));b=getcash(db,t,ADMIN)
-                require(n<=b['balance']+b['bank']-b['spent'],'Insufficient available funds',409)
+                mode=a.get('mode','Cash');require(mode in ('Cash','Bank','UPI'),'Invalid expense payment mode',400)
+                nc,nb=net_funds(b)
+                require(n<=(nc if mode=='Cash' else nb),'Insufficient funds in selected payment mode',409)
                 eid=uuid4().hex;b['spent']+=n
-                create(ref(db,'expenses',eid),{'id':eid,'year':y,'date':day(a.get('date')),'category':txt(a.get('category'),80),'amount':n,'payee':txt(a.get('payee',''),120,False),'voucher':txt(a.get('voucher',''),120,False),'description':txt(a.get('description'),300),'by':username,'recordedAt':now()});put(ref(db,'cash',ADMIN),b)
+                field='cash_spent' if mode=='Cash' else 'bank_spent'
+                b[field]=b.get(field,0)+n
+                create(ref(db,'expenses',eid),{'id':eid,'year':y,'date':day(a.get('date')),'category':txt(a.get('category'),80),'amount':n,'mode':mode,'payee':txt(a.get('payee',''),120,False),'voucher':txt(a.get('voucher',''),120,False),'description':txt(a.get('description'),300),'by':username,'recordedAt':now()});put(ref(db,'cash',ADMIN),b)
             elif op in ('new_year','fee_structure','due_day'):
                 require(isadmin(current)); conf=cfg(db,t)
                 if op=='new_year':
