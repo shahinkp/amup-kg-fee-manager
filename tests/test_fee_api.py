@@ -158,6 +158,27 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.state()['cash']['alice']['balance'],0)
         self.assertEqual(self.state()['cash']['admin']['balance'],3550)
 
+
+    def test_enquiry_advance_conversion(self):
+        self.assertEqual(self.command('new_year',{'year':'2027-28','base':'2026-27'}).status_code,200)
+        self.assertEqual(self.command('add_division',{'year':'2027-28','division':'LKG A'}).status_code,200)
+        r=self.command('add_enquiry',{'year':'2027-28','name':'Fictional','parent':'Test parent','phone':'0000000000','class':'LKG'})
+        self.assertEqual(r.status_code,200,r.text)
+        eid=r.json()['id']
+        self.assertEqual(len(self.state()['students']),0)
+        key=uuid4().hex
+        payment={'id':eid,'fee':'Admission Fee','amount':1000,'mode':'Cash'}
+        self.assertEqual(self.command('enquiry_advance',payment,key).status_code,200)
+        self.assertEqual(self.command('enquiry_advance',payment,key).status_code,200)
+        self.assertEqual(self.state()['cash']['admin']['balance'],1000)
+        self.assertEqual(self.command('convert_enquiry',{'id':eid,'division':'LKG A','adno':'NEW2027','join':'2027-06-01'}).status_code,200)
+        st=self.state()
+        self.assertEqual(len(st['students']),1)
+        self.assertEqual(st['payments'][0]['amount'],1000)
+        self.assertEqual(st['cash']['admin']['balance'],1000)
+        self.assertEqual(st['enquiries'][0]['status'],'Converted')
+        self.assertEqual(self.command('enquiry_advance',payment).status_code,409)
+
     def test_money(self):
         self.assertEqual(f.cents('0.01'),1)
         for v in ('NaN','1.001',-1,0):
