@@ -57,7 +57,18 @@ def now(): return datetime.now(timezone.utc).isoformat()
 def today(): return datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
 def public_amounts(rows): return [dict(r,amount=r['amount']/100) for r in rows]
 def config_default(): return {'years':{'2026-27':DEFAULT.copy()},'dueDay':1}
-def cash_default(): return {'balance':0,'reserved':0,'bank':0,'spent':0}
+def cash_default(): return {'balance':0,'reserved':0,'bank':0,'spent':0,'cash_spent':0,'bank_spent':0}
+
+def expense_split(b):
+    # Legacy expenses did not record a payment mode. Allocate cash first;
+    # preserve the original aggregate expense total and identify the assumption.
+    legacy=b.get('spent',0)-b.get('cash_spent',0)-b.get('bank_spent',0)
+    cash_legacy=min(max(0,legacy),max(0,b['balance']-b.get('cash_spent',0)))
+    return b.get('cash_spent',0)+cash_legacy,b.get('bank_spent',0)+legacy-cash_legacy
+
+def net_funds(b):
+    cash_spent,bank_spent=expense_split(b)
+    return b['balance']-cash_spent,b['bank']-bank_spent
 
 class Command(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -76,6 +87,16 @@ def install(app,database,collection,authenticated):
         return d
     def getcash(db,t,key): return get(ref(db,'cash',key),t,cash_default())
     def cfg(db,t=None): return get(ref(db,'settings','config'),t,config_default())
+    def division_name(value):
+        return ' '.join(txt(value,40).upper().split())
+    def division_catalog(db,t):
+        conf=cfg(db,t)
+        catalog={k:list(v) for k,v in conf.get('divisions',{}).items()}
+        # Preserve existing divisions from legacy student records.
+        for doc in collection(db,'fee_students').stream(transaction=t):
+            item=doc.to_dict(); y=item['year']; name=item['division']
+            if name not in catalog.setdefault(y,[]): catalog[y].append(name)
+        return conf,catalog
 
     @app.get('/api/fee/state')
     def state(identity=Depends(authenticated)):
@@ -95,6 +116,12 @@ def install(app,database,collection,authenticated):
                 if isadmin(u) or u.get('officer') or s['id']==username:
                     b=getcash(db,t,s['id'])
                     cash[s['id']]={k:v/100 for k,v in b.items() if isadmin(u) or k in ('balance','reserved')}
+                    if s['id']==ADMIN:
+                        nc,nb=net_funds(b)
+                        cash[s['id']]['balance']=nc/100
+                        if isadmin(u):
+                            cash[s['id']]['bank']=nb/100
+                            cash[s['id']]['legacy_expenses']=(b.get('spent',0)-b.get('cash_spent',0)-b.get('bank_spent',0))/100
             tq=collection(db,'fee_transfers')
             if isadmin(u):
                 tr=[s.to_dict() for s in tq.stream(transaction=t)]
@@ -109,7 +136,11 @@ def install(app,database,collection,authenticated):
                 pp.extend(public_amounts(s['payments']))
                 cc.extend(public_amounts(s['concessions']))
                 students.append({k:v for k,v in s.items() if k not in ('payments','concessions','created_by')} | {'fees':{k:v/100 for k,v in s['fees'].items()}})
-            return {'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
+            catalog={k:list(v) for k,v in config.get('divisions',{}).items()}
+            for item in ss:
+                if item['division'] not in catalog.setdefault(item['year'],[]): catalog[item['year']].append(item['division'])
+            if not isadmin(u): catalog={y:[v for v in names if u.get('teacher') and v==u.get('division')] for y,names in catalog.items()}
+            return {'divisions':catalog,'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
         return read(db.transaction(read_only=True))
 
     @app.post('/api/fee/command')
@@ -141,23 +172,54 @@ def install(app,database,collection,authenticated):
                 s=get(r,t)
                 require(canstudent(current,s))
                 return r,s
-            if op=='add_students':
+            if op=='add_division':
+                require(isadmin(current)); y=yr(a.get('year'))
+                conf,catalog=division_catalog(db,t)
+                require(y in conf['years'],'Unknown year',400)
+                name=division_name(a.get('division'))
+                require(name not in catalog.get(y,[]),'Division already exists',409)
+                catalog.setdefault(y,[]).append(name)
+                conf['divisions']=catalog
+                put(ref(db,'settings','config'),conf)
+            elif op=='assign_teacher':
+                require(isadmin(current)); y=yr(a.get('year'))
+                conf,catalog=division_catalog(db,t)
+                name=division_name(a.get('division'))
+                require(name in catalog.get(y,[]),'Unknown division',400)
+                require(y==max(conf['years']),'Teacher assignment applies to latest academic year',409)
+                target=ident(a.get('username')); tr=staffref(db,target); teacher=get(tr,t)
+                require(teacher.get('active') and teacher.get('teacher') and not isadmin(teacher),'Choose an active teacher',400)
+                teacher['division']=name
+                teacher['session_version']=teacher.get('session_version',0)+1
+                put(tr,teacher)
+            elif op=='transfer_student':
+                require(isadmin(current)); r,s=student()
+                conf,catalog=division_catalog(db,t)
+                name=division_name(a.get('division'))
+                require(name in catalog.get(s['year'],[]),'Unknown division',400)
+                s['division']=name; s['division_changed_at']=now();s['division_changed_by']=username
+                put(r,s)
+            elif op=='add_students':
                 require(isadmin(current))
                 y=yr(a.get('year')); conf=cfg(db,t)
                 require(y in conf['years'],'Academic year not found',400)
                 rows=a.get('rows')
                 require(isinstance(rows,list) and 1<=len(rows)<=50,'Import 1–50 students at a time',400)
                 seen=set(); prepared=[]
+                catalog=conf.get('divisions',{})
+                allowed=catalog.get(y,[])
                 for v in rows:
                     require(isinstance(v,dict),'Invalid student',400)
                     ad=txt(v.get('adno'),40); unique=ad.casefold()
                     require(unique not in seen,'Duplicate admission number',409); seen.add(unique)
                     ar=ref(db,'admissions',hashlib.sha256((y+'|'+unique).encode()).hexdigest())
                     require(not ar.get(transaction=t).exists,'Admission number already exists',409)
+                    division=division_name(v.get('division'))
+                    require(not allowed or division in allowed,'Create division before admission',400)
                     plan=v.get('plan')
                     require(plan in ('new','existing'),'Invalid fee plan',400)
                     sid=uuid4().hex
-                    s={'id':sid,'year':y,'adno':ad,'name':txt(v.get('name'),100),'division':txt(v.get('division'),40).upper(),'parent':txt(v.get('parent',''),100,False),'phone':txt(v.get('phone',''),30,False),'join':day(v.get('join')),'plan':plan,'fees':{k:n for k,n in conf['years'][y].items() if plan=='new' or k in MONTHS},'payments':[],'concessions':[],'created_by':username}
+                    s={'id':sid,'year':y,'adno':ad,'name':txt(v.get('name'),100),'division':division,'parent':txt(v.get('parent',''),100,False),'phone':txt(v.get('phone',''),30,False),'join':day(v.get('join')),'plan':plan,'fees':{k:n for k,n in conf['years'][y].items() if plan=='new' or k in MONTHS},'payments':[],'concessions':[],'created_by':username}
                     prepared.append(sid); create(ar,{'sid':sid}); create(ref(db,'students',sid),s)
                 result['ids']=prepared
             elif op=='pay':
@@ -211,14 +273,18 @@ def install(app,database,collection,authenticated):
             elif op=='expense':
                 require(isadmin(current)); y=yr(a.get('year'));require(y in cfg(db,t)['years'],'Unknown year',400)
                 n=cents(a.get('amount'));b=getcash(db,t,ADMIN)
-                require(n<=b['balance']+b['bank']-b['spent'],'Insufficient available funds',409)
+                mode=a.get('mode','Cash');require(mode in ('Cash','Bank','UPI'),'Invalid expense payment mode',400)
+                nc,nb=net_funds(b)
+                require(n<=(nc if mode=='Cash' else nb),'Insufficient funds in selected payment mode',409)
                 eid=uuid4().hex;b['spent']+=n
-                create(ref(db,'expenses',eid),{'id':eid,'year':y,'date':day(a.get('date')),'category':txt(a.get('category'),80),'amount':n,'payee':txt(a.get('payee',''),120,False),'voucher':txt(a.get('voucher',''),120,False),'description':txt(a.get('description'),300),'by':username,'recordedAt':now()});put(ref(db,'cash',ADMIN),b)
+                field='cash_spent' if mode=='Cash' else 'bank_spent'
+                b[field]=b.get(field,0)+n
+                create(ref(db,'expenses',eid),{'id':eid,'year':y,'date':day(a.get('date')),'category':txt(a.get('category'),80),'amount':n,'mode':mode,'payee':txt(a.get('payee',''),120,False),'voucher':txt(a.get('voucher',''),120,False),'description':txt(a.get('description'),300),'by':username,'recordedAt':now()});put(ref(db,'cash',ADMIN),b)
             elif op in ('new_year','fee_structure','due_day'):
                 require(isadmin(current)); conf=cfg(db,t)
                 if op=='new_year':
                     y=yr(a.get('year')); base=yr(a.get('base'))
-                    require(y not in conf['years'] and base in conf['years'],'Invalid new year',409);conf['years'][y]=dict(conf['years'][base])
+                    require(y not in conf['years'] and base in conf['years'],'Invalid new year',409);conf['years'][y]=dict(conf['years'][base]); conf.setdefault('divisions',{})[y]=list(conf.get('divisions',{}).get(base,[]))
                 elif op=='fee_structure':
                     y=yr(a.get('year')); f=a.get('fees')
                     require(y in conf['years'] and isinstance(f,dict) and set(f)==set(FEES),'Invalid fee structure',400);conf['years'][y]={k:cents(v,True) for k,v in f.items()}
