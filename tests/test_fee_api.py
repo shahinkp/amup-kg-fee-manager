@@ -127,6 +127,37 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.command('expense',dict(x,mode='Bank')).status_code,409)
         self.assertEqual(f.net_funds({'balance':550000,'bank':0,'spent':100000}), (450000,0))
 
+
+    def test_admission_duty_cash_and_revocation(self):
+        old=self.student('LKG B','OLD')
+        self.assertEqual(self.command('add_division',{'year':'2026-27','division':'UKG A'}).status_code,200)
+        row={'adno':'NEW','name':'Fictional admission','division':'UKG A','join':f.today(),'plan':'new'}
+        payload={'year':'2026-27','rows':[row]}
+        self.actor='alice'
+        self.assertEqual(self.command('add_students',payload).status_code,403)
+        self.actor='admin'
+        duty={'username':'alice','year':'2026-27','enabled':True,'from':f.today(),'until':f.today()}
+        self.assertEqual(self.command('set_admission_duty',duty).status_code,200)
+        self.actor='alice'
+        r=self.command('add_students',payload);self.assertEqual(r.status_code,200,r.text)
+        sid=r.json()['ids'][0]
+        self.assertEqual(self.payment(old).status_code,403)
+        self.assertEqual(self.command('pay',{'sid':sid,'lines':[{'fee':'Admission Fee','amount':3000},{'fee':'June','amount':550}],'date':f.today(),'mode':'Cash'}).status_code,200)
+        self.assertEqual(self.command('pay',{'sid':sid,'lines':[{'fee':'July','amount':550}],'date':f.today(),'mode':'Cash'}).status_code,403)
+        self.assertEqual(self.state()['cash']['alice']['balance'],3550)
+        self.assertEqual(self.command('request_transfer',{'to':'admin','amount':3550,'year':'2026-27'}).status_code,200)
+        tid=self.state()['transfers'][0]['id']
+        self.actor='admin'
+        self.assertEqual(self.state()['cash']['alice']['balance'],3550)
+        self.assertEqual(self.command('set_admission_duty',dict(duty,enabled=False)).status_code,200)
+        self.actor='alice'
+        self.assertEqual(self.payment(sid).status_code,403)
+        self.assertEqual(self.state()['cash']['alice']['balance'],3550)
+        self.actor='admin'
+        self.assertEqual(self.command('accept_transfer',{'id':tid}).status_code,200)
+        self.assertEqual(self.state()['cash']['alice']['balance'],0)
+        self.assertEqual(self.state()['cash']['admin']['balance'],3550)
+
     def test_money(self):
         self.assertEqual(f.cents('0.01'),1)
         for v in ('NaN','1.001',-1,0):
