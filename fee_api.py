@@ -153,7 +153,15 @@ def install(app,database,collection,authenticated):
             for item in ss:
                 if item['division'] not in catalog.setdefault(item['year'],[]): catalog[item['year']].append(item['division'])
             if not isadmin(u): catalog={y:[v for v in names if (duty_active(u) and y==u.get('admission_duty_year')) or (u.get('teacher') and v==u.get('division'))] for y,names in catalog.items()}
-            return {'admissionDuty':duty_active(u),'admissionDutyYear':u.get('admission_duty_year'),'divisions':catalog,'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
+            eq=collection(db,'fee_enquiries')
+            if not isadmin(u):
+                eq=eq.where(filter=FieldFilter('created_by','==',username))
+            enquiries=[]
+            for doc in eq.stream(transaction=t):
+                e=doc.to_dict()
+                # Staff retain access to their own enquiry receipts for reconciliation.
+                enquiries.append(dict(e,advances=public_amounts(e['advances'])))
+            return {'enquiries':enquiries,'admissionDuty':duty_active(u),'admissionDutyYear':u.get('admission_duty_year'),'divisions':catalog,'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
         return read(db.transaction(read_only=True))
 
     @app.post('/api/fee/command')
@@ -185,7 +193,48 @@ def install(app,database,collection,authenticated):
                 s=get(r,t)
                 require(canstudent(current,s) or (for_payment and duty_student(current,s,username)))
                 return r,s
-            if op=='set_admission_duty':
+            if op=='add_enquiry':
+                y=yr(a.get('year')); conf=cfg(db,t)
+                require(y in conf['years'],'Create the upcoming academic year first',400)
+                require(isadmin(current) or (duty_active(current) and y==current.get('admission_duty_year')))
+                eid=uuid4().hex
+                birth=day(a['dob']) if a.get('dob') else ''
+                require(not birth or birth<=today(),'Invalid birth date',400)
+                e={'id':eid,'year':y,'name':txt(a.get('name'),100),'dob':birth,'parent':txt(a.get('parent'),100),'phone':txt(a.get('phone'),30),'address':txt(a.get('address',''),300,False),'class':txt(a.get('class'),40).upper(),'remarks':txt(a.get('remarks',''),300,False),'date':today(),'created_by':username,'status':'Enquiry','advances':[],'createdAt':now()}
+                create(ref(db,'enquiries',eid),e);result['id']=eid
+            elif op in ('enquiry_advance','convert_enquiry'):
+                r=ref(db,'enquiries',a.get('id')); e=get(r,t)
+                require(isadmin(current) or (duty_active(current) and e['created_by']==username and e['year']==current.get('admission_duty_year')))
+                require(e['status'] in ('Enquiry','Booked'),'Enquiry already converted',409)
+                conf=cfg(db,t); y=e['year']; fees=conf['years'][y]
+                if op=='enquiry_advance':
+                    n=cents(a.get('amount')); k=a.get('fee'); mode=a.get('mode')
+                    require(k in ('Admission Fee','Diary','Special Fee','Book Fee','June','March'),'Choose an admission package fee',400)
+                    require(mode in ('Cash','Bank','UPI'),'Invalid payment mode',400)
+                    require(n+sum(p['amount'] for p in e['advances'] if p['fee']==k)<=fees[k],'Advance exceeds fee amount',409)
+                    require(len(e['advances'])<100,'Advance ledger limit reached',409)
+                    rid='A-'+y+'-'+uuid4().hex[:16]
+                    e['advances'].append({'id':uuid4().hex,'fee':k,'amount':n,'mode':mode,'date':today(),'by':username,'rid':rid,'recordedAt':now(),'year':y})
+                    e['status']='Booked'
+                    owner=username if mode=='Cash' else ADMIN
+                    b=getcash(db,t,owner);b['balance' if mode=='Cash' else 'bank']+=n
+                    put(ref(db,'cash',owner),b);put(r,e);result['rid']=rid
+                else:
+                    require(isadmin(current),'Only Super Admin can confirm admission')
+                    division=division_name(a.get('division'))
+                    _,catalog=division_catalog(db,t)
+                    require(division in catalog.get(y,[]),'Create or select a registered division',400)
+                    ad=txt(a.get('adno'),40)
+                    ar=ref(db,'admissions',hashlib.sha256((y+'|'+ad.casefold()).encode()).hexdigest())
+                    require(not ar.get(transaction=t).exists,'Admission number already exists',409)
+                    for k in fees:
+                        require(sum(p['amount'] for p in e['advances'] if p['fee']==k)<=fees[k],'Advance exceeds current fee structure; reconcile before conversion',409)
+                    sid=uuid4().hex
+                    payments=[dict(p,sid=sid) for p in e['advances']]
+                    student={'id':sid,'year':y,'adno':ad,'name':e['name'],'division':division,'parent':e['parent'],'phone':e['phone'],'dob':e['dob'],'address':e['address'],'join':day(a.get('join')),'plan':'new','fees':dict(fees),'payments':payments,'concessions':[],'created_by':username,'enquiry_id':e['id']}
+                    e.update(status='Converted',student_id=sid,converted_at=now(),converted_by=username)
+                    create(ar,{'sid':sid});create(ref(db,'students',sid),student);put(r,e);result['sid']=sid
+            elif op=='set_admission_duty':
                 require(isadmin(current))
                 target=ident(a.get('username')); tr=staffref(db,target); teacher=get(tr,t)
                 require(teacher.get('active') and not isadmin(teacher),'Choose active staff',400)
