@@ -56,6 +56,12 @@ def duty_active(u):
     return bool(u.get('active') and u.get('admission_duty_from','9999-12-31')<=today()<=u.get('admission_duty_until',''))
 def duty_student(u,s,username):
     return duty_active(u) and s.get('created_by')==username and s.get('admission_duty_created') is True and s.get('year')==u.get('admission_duty_year')
+def settled(s,k):
+    return sum(p['amount'] for p in s['payments'] if p['fee']==k)+sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
+def month_range(a):
+    start,end=a.get('from'),a.get('until')
+    require(start in MONTHS and end in MONTHS and MONTHS.index(start)<=MONTHS.index(end),'Invalid month range',400)
+    return MONTHS[MONTHS.index(start):MONTHS.index(end)+1]
 def due(s,k): return s['fees'].get(k,0)-sum(p['amount'] for p in s['payments'] if p['fee']==k)-sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
 def now(): return datetime.now(timezone.utc).isoformat()
 def today(): return datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
@@ -294,6 +300,44 @@ def install(app,database,collection,authenticated):
                 teacher['division']=name
                 teacher['session_version']=teacher.get('session_version',0)+1
                 put(tr,teacher)
+            elif op in ('revise_monthly_fee','set_bus_fee','waive_month'):
+                require(isadmin(current)); r,s=student()
+                require(s.get('status','Active')!='Withdrawn','Student withdrawn',409)
+                reason=txt(a.get('reason'),300)
+                selected=month_range(a)
+                bus=op=='set_bus_fee' or (op=='waive_month' and a.get('kind')=='bus')
+                if op=='waive_month':
+                    require(len(selected)==1,'Select one month for a waiver',400)
+                    require(a.get('kind') in ('tuition','bus'),'Invalid fee category',400)
+                    new=None
+                else:
+                    new=cents(a.get('amount'),True)
+                    if not bus:
+                        standard=cfg(db,t)['years'][s['year']]
+                        require(all(new<=standard[m] for m in selected),'Revised tuition exceeds standard fee',400)
+                changes={}
+                for m in selected:
+                    k='Bus '+m if bus else m
+                    old=s['fees'].get(k,0)
+                    if op=='waive_month':
+                        require(k in s['fees'] and due(s,k)>0,'No outstanding fee to waive',409)
+                        target=settled(s,k)
+                    elif new==0 and bus:
+                        target=settled(s,k)
+                    else:
+                        target=new
+                        require(target>=settled(s,k),'Cannot reduce below amounts already paid or waived; choose later months or reconcile separately',409)
+                    if old!=target:
+                        s['fees'][k]=target;changes[k]={'old':old,'new':target}
+                if op=='set_bus_fee':
+                    route=txt(a.get('route',''),100,False); number=txt(a.get('bus',''),40,False); pickup=txt(a.get('pickup',''),100,False)
+                    schedule=s.setdefault('transport',{})
+                    for m in selected:
+                        schedule[m]={'active':new>0,'amount':new,'route':route,'bus':number,'pickup':pickup}
+                history=s.setdefault('fee_revisions',[])
+                require(len(history)<150,'Revision history limit reached',409)
+                history.append({'id':uuid4().hex,'op':op,'reason':reason,'from':selected[0],'until':selected[-1],'changes':changes,'by':username,'recordedAt':now()})
+                put(r,s)
             elif op=='withdraw_student':
                 require(isadmin(current)); r,s=student()
                 require(s.get('status','Active')!='Withdrawn','Student already withdrawn',409)
@@ -305,12 +349,15 @@ def install(app,database,collection,authenticated):
                 # Retain charges already paid or waived, including advance payments.
                 # Only uncollected future monthly charges are discontinued.
                 adjustments={}
-                for i,k in enumerate(MONTHS):
+                for i,m in enumerate(MONTHS):
+                  for k in (m,'Bus '+m):
                     if i>cutoff and k in s['fees']:
                         old=s['fees'][k]
                         settled=sum(p['amount'] for p in s['payments'] if p['fee']==k)+sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
                         s['fees'][k]=min(old,settled)
                         if old>s['fees'][k]: adjustments[k]=old-s['fees'][k]
+                for i,m in enumerate(MONTHS):
+                    if i>cutoff and m in s.get('transport',{}): s['transport'][m]['active']=False
                 s.update(status='Withdrawn',withdrawal_date=left,withdrawal_reason=reason,withdrawn_by=username,withdrawn_at=now(),withdrawal_adjustments=adjustments)
                 put(r,s)
             elif op=='transfer_student':
@@ -350,7 +397,7 @@ def install(app,database,collection,authenticated):
                 result['ids']=prepared
             elif op=='pay':
                 r,s=student(for_payment=True); lines=a.get('lines')
-                require(isinstance(lines,list) and 1<=len(lines)<=len(FEES),'Invalid payment lines',400)
+                require(isinstance(lines,list) and 1<=len(lines)<=len(FEES)+len(MONTHS),'Invalid payment lines',400)
                 mode=a.get('mode'); require(mode in ('Cash','UPI','Bank'),'Invalid payment mode',400)
                 dt=day(a.get('date')); rid='R-'+s['year']+'-'+uuid4().hex[:16]
                 seen=set(); total=0
