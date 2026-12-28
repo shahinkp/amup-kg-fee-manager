@@ -179,6 +179,43 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(st['enquiries'][0]['status'],'Converted')
         self.assertEqual(self.command('enquiry_advance',payment).status_code,409)
 
+
+    def test_fee_revision_bus_and_withdrawal(self):
+        sid=self.student()
+        self.assertEqual(self.payment(sid,550).status_code,200)
+        self.assertEqual(self.command('revise_monthly_fee',{'sid':sid,'from':'August','until':'March','amount':300,'reason':'Financial difficulty'}).status_code,200)
+        st=self.state()['students'][0]
+        self.assertEqual(st['fees']['June'],550)
+        self.assertEqual(st['fees']['August'],300)
+        self.assertEqual(self.command('waive_month',{'sid':sid,'kind':'tuition','from':'September','until':'September','reason':'Absent'}).status_code,200)
+        self.assertEqual(self.command('set_bus_fee',{'sid':sid,'from':'June','until':'March','amount':800,'reason':'Transport','route':'A'}).status_code,200)
+        self.assertEqual(self.command('pay',{'sid':sid,'lines':[{'fee':'Bus June','amount':800}],'date':f.today(),'mode':'Cash'}).status_code,200)
+        self.assertEqual(self.command('set_bus_fee',{'sid':sid,'from':'October','until':'March','amount':0,'reason':'Stopped transport'}).status_code,200)
+        with patch.object(f,'today',return_value='2026-10-15'):
+            self.assertEqual(self.command('withdraw_student',{'sid':sid,'date':'2026-10-15','reason':'Transfer'}).status_code,200)
+        st=self.state()['students'][0]
+        self.assertEqual(st['status'],'Withdrawn')
+        self.assertEqual(st['fees']['September'],0)
+        self.assertEqual(st['fees']['November'],0)
+        self.assertEqual(st['fees']['Bus June'],800)
+        self.assertEqual(self.state()['cash']['admin']['balance'],1350)
+
+    def test_refund_cash_and_idempotency(self):
+        r=self.command('add_enquiry',{'year':'2026-27','name':'Test','parent':'Test parent','phone':'0000000000','class':'LKG'})
+        self.assertEqual(r.status_code,200,r.text)
+        eid=r.json()['id']
+        self.assertEqual(self.command('enquiry_advance',{'id':eid,'fee':'Admission Fee','amount':1000,'mode':'Cash'}).status_code,200)
+        self.assertEqual(self.command('cancel_enquiry',{'id':eid,'reason':'Cancelled'}).status_code,200)
+        a={'id':eid,'amount':400,'mode':'Cash','paid_by':'admin','reason':'Partial return'}
+        key=uuid4().hex
+        self.assertEqual(self.command('refund_enquiry',a,key).status_code,200)
+        self.assertEqual(self.command('refund_enquiry',a,key).status_code,200)
+        self.assertEqual(self.state()['cash']['admin']['balance'],600)
+        self.assertEqual(self.command('refund_enquiry',dict(a,amount=601)).status_code,409)
+        self.assertEqual(self.command('refund_enquiry',dict(a,amount=600)).status_code,200)
+        self.assertEqual(self.state()['cash']['admin']['balance'],0)
+        self.assertEqual(self.state()['enquiries'][0]['status'],'Refunded')
+
     def test_money(self):
         self.assertEqual(f.cents('0.01'),1)
         for v in ('NaN','1.001',-1,0):
