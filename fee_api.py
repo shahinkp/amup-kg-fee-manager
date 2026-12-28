@@ -353,8 +353,8 @@ def install(app,database,collection,authenticated):
                   for k in (m,'Bus '+m):
                     if i>cutoff and k in s['fees']:
                         old=s['fees'][k]
-                        settled=sum(p['amount'] for p in s['payments'] if p['fee']==k)+sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
-                        s['fees'][k]=min(old,settled)
+                        settled_amount=sum(p['amount'] for p in s['payments'] if p['fee']==k)+sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
+                        s['fees'][k]=min(old,settled_amount)
                         if old>s['fees'][k]: adjustments[k]=old-s['fees'][k]
                 for i,m in enumerate(MONTHS):
                     if i>cutoff and m in s.get('transport',{}): s['transport'][m]['active']=False
