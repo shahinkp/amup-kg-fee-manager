@@ -104,6 +104,29 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.command('approve_concession',{'sid':sid,'id':cid}).status_code,403)
         self.actor='admin';self.assertEqual(self.command('approve_concession',{'sid':sid,'id':cid}).status_code,200)
         self.assertEqual(self.state()['concessions'][0]['status'],'Approved')
+
+    def test_division_management(self):
+        sid=self.student()
+        self.assertEqual(self.command('add_division',{'year':'2026-27','division':'UKG C'}).status_code,200)
+        self.assertIn('LKG A',self.state()['divisions']['2026-27'])
+        self.assertIn('UKG C',self.state()['divisions']['2026-27'])
+        self.assertEqual(self.payment(sid,100).status_code,200)
+        self.assertEqual(self.command('transfer_student',{'sid':sid,'division':'UKG C'}).status_code,200)
+        self.assertEqual(self.state()['students'][0]['division'],'UKG C')
+        self.assertEqual(self.state()['payments'][0]['amount'],100)
+        self.assertEqual(self.command('assign_teacher',{'year':'2026-27','division':'UKG C','username':'alice'}).status_code,200)
+        self.actor='alice'
+        self.assertEqual(self.state()['students'][0]['id'],sid)
+        self.assertEqual(self.command('add_division',{'year':'2026-27','division':'UKG D'}).status_code,403)
+    def test_net_expense_balances(self):
+        sid=self.student()
+        self.assertEqual(self.payment(sid,550).status_code,200)
+        x={'year':'2026-27','date':'2026-06-01','category':'Books','amount':100,'description':'Test','mode':'Cash'}
+        self.assertEqual(self.command('expense',x).status_code,200)
+        self.assertEqual(self.state()['cash']['admin']['balance'],450)
+        self.assertEqual(self.command('expense',dict(x,mode='Bank')).status_code,409)
+        self.assertEqual(f.net_funds({'balance':550000,'bank':0,'spent':100000}), (450000,0))
+
     def test_money(self):
         self.assertEqual(f.cents('0.01'),1)
         for v in ('NaN','1.001',-1,0):
