@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, Depends
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, ConfigDict
 
 PROJECT = os.environ.get('GOOGLE_CLOUD_PROJECT', 'amup-kg-fee-manager')
@@ -239,5 +239,14 @@ from fee_api import install as install_fee_api
 install_fee_api(app,database,collection,authenticated)
 
 @app.get('/cloud', response_class=HTMLResponse)
-def cloud_screen(identity=Depends(authenticated)):
-    return Path(__file__).with_name('cloud.html').read_text(encoding='utf-8')
+def cloud_screen(request: Request):
+    try:
+        authenticated(request)
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise
+        response = RedirectResponse('/', status_code=303)
+        response.headers['Cache-Control'] = 'no-store'
+        response.delete_cookie(COOKIE,path='/',secure=True,httponly=True,samesite='strict')
+        return response
+    return HTMLResponse(Path(__file__).with_name('cloud.html').read_text(encoding='utf-8'),headers={'Cache-Control':'no-store'})
