@@ -75,7 +75,11 @@ async def guard(request: Request, call_next):
         if request.headers.get('sec-fetch-site') == 'cross-site':
             return JSONResponse({'detail':'Cross-site request rejected'}, 403)
         origin = request.headers.get('origin')
-        if origin and origin.rstrip('/') != 'https://' + request.headers.get('host',''):
+        # The authenticated Cloud Shell preview proxy can rewrite Host.
+        # Permit only HTTPS Cloud Shell preview origins with browser same-origin metadata.
+        preview = (request.headers.get('sec-fetch-site') == 'same-origin'
+                   and bool(re.fullmatch(r'https://[a-zA-Z0-9.-]+\.cloudshell\.dev', origin or '')))
+        if origin and origin.rstrip('/') != 'https://' + request.headers.get('host','') and not preview:
             return JSONResponse({'detail':'Origin rejected'}, 403)
         if not request.headers.get('content-type','').startswith('application/json'):
             return JSONResponse({'detail':'JSON required'}, 415)
@@ -84,7 +88,7 @@ async def guard(request: Request, call_next):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Referrer-Policy'] = 'no-referrer'
-    response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    response.headers['Content-Security-Policy'] = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     return response
 
 
@@ -229,3 +233,11 @@ def create_staff(data: StaffCreate, identity=Depends(super_admin)):
     except AlreadyExists:
         raise HTTPException(409,'Username already exists')
     return public_user(username,record)
+
+
+from fee_api import install as install_fee_api
+install_fee_api(app,database,collection,authenticated)
+
+@app.get('/cloud', response_class=HTMLResponse)
+def cloud_screen(identity=Depends(authenticated)):
+    return Path(__file__).with_name('cloud.html').read_text(encoding='utf-8')

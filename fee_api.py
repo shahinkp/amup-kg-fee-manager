@@ -1,0 +1,234 @@
+"""Private staging fee API. No production or local-device data migration."""
+import re
+import hashlib
+import json
+from zoneinfo import ZoneInfo
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
+from uuid import uuid4
+
+from fastapi import HTTPException, Depends
+from pydantic import BaseModel, ConfigDict, Field
+from google.cloud import firestore
+from google.cloud.firestore_v1.base_query import FieldFilter
+
+MONTHS = 'June July August September October November December January February March'.split()
+FEES = ['Admission Fee','Diary','Special Fee','Book Fee'] + MONTHS
+DEFAULT = dict(zip(FEES,[300000,3000,27000,110000]+[55000]*10))
+ADMIN = 'admin'
+
+def fail(msg, status=400):
+    raise HTTPException(status,msg)
+
+def require(ok,msg='Permission denied',status=403):
+    if not ok: fail(msg,status)
+
+def cents(x, zero=False):
+    try:
+        n=Decimal(str(x))*100
+        if not n.is_finite() or n!=n.to_integral_value() or n<0 or n>100000000 or (not zero and n==0):
+            raise ValueError()
+        return int(n)
+    except (ValueError,InvalidOperation,TypeError):
+        fail('Invalid monetary amount')
+
+def txt(x, limit=120, required=True):
+    if not isinstance(x,str): fail('Invalid text')
+    x=x.strip()
+    if len(x)>limit or (required and not x): fail('Missing or invalid text')
+    return x
+
+def day(x):
+    try: return date.fromisoformat(x).isoformat()
+    except (ValueError,TypeError): fail('Invalid date')
+
+def ident(x):
+    if not isinstance(x,str) or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,80}',x) or x in ('.','..'): fail('Invalid identifier')
+    return x
+
+def yr(x):
+    if not isinstance(x,str) or not re.fullmatch(r'20\d\d-\d\d',x) or (int(x[:4])+1)%100!=int(x[-2:]): fail('Invalid academic year')
+    return x
+
+def isadmin(u): return u.get('role')=='super_admin'
+def canstudent(u,s): return isadmin(u) or (u.get('teacher') is True and u.get('division')==s.get('division'))
+def due(s,k): return s['fees'].get(k,0)-sum(p['amount'] for p in s['payments'] if p['fee']==k)-sum(c['amount'] for c in s['concessions'] if c['fee']==k and c['status']=='Approved')
+def now(): return datetime.now(timezone.utc).isoformat()
+def today(): return datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
+def public_amounts(rows): return [dict(r,amount=r['amount']/100) for r in rows]
+def config_default(): return {'years':{'2026-27':DEFAULT.copy()},'dueDay':1}
+def cash_default(): return {'balance':0,'reserved':0,'bank':0,'spent':0}
+
+class Command(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    op: str=Field(max_length=40)
+    key: str=Field(pattern=r'^[a-zA-Z0-9_-]{16,80}$')
+    data: dict
+
+def install(app,database,collection,authenticated):
+    def ref(db,group,key): return collection(db,'fee_'+group).document(ident(key))
+    def staffref(db,key): return collection(db,'staff').document(ident(key))
+    def get(ref,t,default=None):
+        d=ref.get(transaction=t).to_dict()
+        if d is None:
+            if default is not None: return default
+            fail('Record not found',404)
+        return d
+    def getcash(db,t,key): return get(ref(db,'cash',key),t,cash_default())
+    def cfg(db,t=None): return get(ref(db,'settings','config'),t,config_default())
+
+    @app.get('/api/fee/state')
+    def state(identity=Depends(authenticated)):
+        username,u=identity
+        db=database()
+        # Read a consistent snapshot, then project only authorized records.
+        @firestore.transactional
+        def read(t):
+            config=cfg(db,t)
+            staff=[dict(id=s.id,**{k:s.to_dict().get(k) for k in ('name','teacher','officer','division','active','role')}) for s in collection(db,'staff').stream(transaction=t)]
+            q=collection(db,'fee_students')
+            if not isadmin(u):
+                q=q.where(filter=FieldFilter('division','==',u.get('division'))) if u.get('teacher') else None
+            ss=[s.to_dict() for s in q.stream(transaction=t)] if q is not None else []
+            cash={}
+            for s in staff:
+                if isadmin(u) or u.get('officer') or s['id']==username:
+                    b=getcash(db,t,s['id'])
+                    cash[s['id']]={k:v/100 for k,v in b.items() if isadmin(u) or k in ('balance','reserved')}
+            tq=collection(db,'fee_transfers')
+            if isadmin(u):
+                tr=[s.to_dict() for s in tq.stream(transaction=t)]
+            else:
+                found={}
+                for field in ('from','to'):
+                    for s in tq.where(filter=FieldFilter(field,'==',username)).stream(transaction=t): found[s.id]=s.to_dict()
+                tr=list(found.values())
+            ex=[s.to_dict() for s in collection(db,'fee_expenses').stream(transaction=t)] if isadmin(u) else []
+            pp=[]; cc=[]; students=[]
+            for s in ss:
+                pp.extend(public_amounts(s['payments']))
+                cc.extend(public_amounts(s['concessions']))
+                students.append({k:v for k,v in s.items() if k not in ('payments','concessions','created_by')} | {'fees':{k:v/100 for k,v in s['fees'].items()}})
+            return {'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
+        return read(db.transaction(read_only=True))
+
+    @app.post('/api/fee/command')
+    def command(c:Command,identity=Depends(authenticated)):
+        username,u=identity
+        db=database(); a=c.data; op=c.op; key=c.key
+        # Limit command payloads and reject non-finite JSON before any writes.
+        try: encoded=json.dumps(a,ensure_ascii=False,allow_nan=False)
+        except (ValueError,TypeError): fail('Invalid command data')
+        require(len(encoded.encode('utf-8'))<=100000,'Command too large',413)
+        # Every operation uses an idempotency record. All monetary checks and
+        # updates occur in one transaction; clients cannot set ledger state.
+        @firestore.transactional
+        def run(t):
+            marker=ref(db,'commands',hashlib.sha256((username+'|'+key).encode()).hexdigest())
+            fingerprint=hashlib.sha256(json.dumps(a,sort_keys=True,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+            current=get(staffref(db,username),t)
+            require(current.get('active') and current.get('session_version',0)==u.get('session_version',0))
+            prior=marker.get(transaction=t).to_dict()
+            if prior:
+                require(prior.get('op')==op and prior.get('fingerprint')==fingerprint,'Request key already used',409)
+                return prior['result']
+            result={'ok':True}
+            writes=[]
+            def put(r,v): writes.append((r,v,False))
+            def create(r,v): writes.append((r,v,True))
+            def student():
+                r=ref(db,'students',a.get('sid'))
+                s=get(r,t)
+                require(canstudent(current,s))
+                return r,s
+            if op=='add_students':
+                require(isadmin(current))
+                y=yr(a.get('year')); conf=cfg(db,t)
+                require(y in conf['years'],'Academic year not found',400)
+                rows=a.get('rows')
+                require(isinstance(rows,list) and 1<=len(rows)<=50,'Import 1–50 students at a time',400)
+                seen=set(); prepared=[]
+                for v in rows:
+                    require(isinstance(v,dict),'Invalid student',400)
+                    ad=txt(v.get('adno'),40); unique=ad.casefold()
+                    require(unique not in seen,'Duplicate admission number',409); seen.add(unique)
+                    ar=ref(db,'admissions',hashlib.sha256((y+'|'+unique).encode()).hexdigest())
+                    require(not ar.get(transaction=t).exists,'Admission number already exists',409)
+                    plan=v.get('plan')
+                    require(plan in ('new','existing'),'Invalid fee plan',400)
+                    sid=uuid4().hex
+                    s={'id':sid,'year':y,'adno':ad,'name':txt(v.get('name'),100),'division':txt(v.get('division'),40).upper(),'parent':txt(v.get('parent',''),100,False),'phone':txt(v.get('phone',''),30,False),'join':day(v.get('join')),'plan':plan,'fees':{k:n for k,n in conf['years'][y].items() if plan=='new' or k in MONTHS},'payments':[],'concessions':[],'created_by':username}
+                    prepared.append(sid); create(ar,{'sid':sid}); create(ref(db,'students',sid),s)
+                result['ids']=prepared
+            elif op=='pay':
+                r,s=student(); lines=a.get('lines')
+                require(isinstance(lines,list) and 1<=len(lines)<=len(FEES),'Invalid payment lines',400)
+                mode=a.get('mode'); require(mode in ('Cash','UPI','Bank'),'Invalid payment mode',400)
+                dt=day(a.get('date')); rid='R-'+s['year']+'-'+uuid4().hex[:16]
+                seen=set(); total=0
+                for line in lines:
+                    require(isinstance(line,dict),'Invalid payment',400)
+                    k=line.get('fee'); require(isinstance(k,str) and k in s['fees'] and k not in seen,'Invalid or duplicate fee',400); seen.add(k)
+                    n=cents(line.get('amount')); require(n<=due(s,k),'Payment exceeds current balance',409); total+=n
+                    s['payments'].append({'id':uuid4().hex,'sid':s['id'],'year':s['year'],'fee':k,'amount':n,'mode':mode,'date':dt,'by':username,'rid':rid,'recordedAt':now()})
+                require(len(s['payments'])<=500,'Student ledger limit reached',409)
+                owner=username if mode=='Cash' else ADMIN
+                b=getcash(db,t,owner); b['balance' if mode=='Cash' else 'bank']+=total
+                put(r,s);put(ref(db,'cash',owner),b);result['rid']=rid
+            elif op=='request_transfer':
+                require(not isadmin(current))
+                target=ident(a.get('to')); dest=get(staffref(db,target),t)
+                require(target!=username and dest.get('active') and ((target==ADMIN and isadmin(dest)) or (dest.get('officer') and not current.get('officer'))),'Invalid cash recipient',400)
+                n=cents(a.get('amount')); b=getcash(db,t,username)
+                require(n<=b['balance']-b['reserved'],'Insufficient unreserved cash',409)
+                y=yr(a.get('year')); require(y in cfg(db,t)['years'],'Unknown year',400)
+                tid=uuid4().hex; b['reserved']+=n
+                create(ref(db,'transfers',tid),{'id':tid,'from':username,'to':target,'amount':n,'year':y,'date':today(),'status':'Pending','createdAt':now()})
+                put(ref(db,'cash',username),b)
+            elif op in ('accept_transfer','reject_transfer'):
+                r=ref(db,'transfers',a.get('id')); tr=get(r,t)
+                require(tr['to']==username); require(tr['status']=='Pending','Already resolved',409)
+                b=getcash(db,t,tr['from']); n=tr['amount']
+                require(b['reserved']>=n and b['balance']>=n,'Inconsistent balance',409)
+                b['reserved']-=n
+                if op=='accept_transfer':
+                    dest=getcash(db,t,username); b['balance']-=n; dest['balance']+=n
+                    put(ref(db,'cash',username),dest)
+                tr.update(status='Accepted' if op=='accept_transfer' else 'Rejected',resolvedAt=now(),resolvedBy=username)
+                put(ref(db,'cash',tr['from']),b);put(r,tr)
+            elif op=='request_concession':
+                r,s=student(); k=a.get('fee'); n=cents(a.get('amount'))
+                require(isinstance(k,str) and k in s['fees'] and n<=due(s,k),'Concession exceeds balance',409)
+                s['concessions'].append({'id':uuid4().hex,'sid':s['id'],'year':s['year'],'fee':k,'amount':n,'reason':txt(a.get('reason'),300),'authority':txt(a.get('authority')),'obtained':txt(a.get('obtained')),'approvaldate':day(a.get('approvaldate')),'ref':txt(a.get('ref',''),200,False),'by':username,'status':'Pending','createdAt':now()})
+                require(len(s['concessions'])<=200,'Concession ledger limit reached',409)
+                put(r,s)
+            elif op in ('approve_concession','reject_concession'):
+                require(isadmin(current)); r,s=student()
+                con=next((x for x in s['concessions'] if x['id']==a.get('id')),None)
+                require(con is not None and con['status']=='Pending','Concession not pending',409)
+                if op=='approve_concession': require(con['amount']<=due(s,con['fee']),'Concession exceeds remaining balance',409)
+                con.update(status='Approved' if op=='approve_concession' else 'Rejected',verifiedAt=now(),verifiedBy=username);put(r,s)
+            elif op=='expense':
+                require(isadmin(current)); y=yr(a.get('year'));require(y in cfg(db,t)['years'],'Unknown year',400)
+                n=cents(a.get('amount'));b=getcash(db,t,ADMIN)
+                require(n<=b['balance']+b['bank']-b['spent'],'Insufficient available funds',409)
+                eid=uuid4().hex;b['spent']+=n
+                create(ref(db,'expenses',eid),{'id':eid,'year':y,'date':day(a.get('date')),'category':txt(a.get('category'),80),'amount':n,'payee':txt(a.get('payee',''),120,False),'voucher':txt(a.get('voucher',''),120,False),'description':txt(a.get('description'),300),'by':username,'recordedAt':now()});put(ref(db,'cash',ADMIN),b)
+            elif op in ('new_year','fee_structure','due_day'):
+                require(isadmin(current)); conf=cfg(db,t)
+                if op=='new_year':
+                    y=yr(a.get('year')); base=yr(a.get('base'))
+                    require(y not in conf['years'] and base in conf['years'],'Invalid new year',409);conf['years'][y]=dict(conf['years'][base])
+                elif op=='fee_structure':
+                    y=yr(a.get('year')); f=a.get('fees')
+                    require(y in conf['years'] and isinstance(f,dict) and set(f)==set(FEES),'Invalid fee structure',400);conf['years'][y]={k:cents(v,True) for k,v in f.items()}
+                else:
+                    n=a.get('day');require(type(n) is int and 1<=n<=28,'Invalid due day',400);conf['dueDay']=n
+                put(ref(db,'settings','config'),conf)
+            else: fail('Unknown operation')
+            for r,v,new in writes:
+                if new:t.create(r,v)
+                else:t.set(r,v)
+            t.create(marker,{'op':op,'fingerprint':fingerprint,'result':result,'createdAt':now()})
+            return result
+        return run(db.transaction())
