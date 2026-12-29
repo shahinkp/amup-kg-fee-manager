@@ -239,7 +239,10 @@ function correctPayment(id,move){
  const owners=p.mode==='Cash'?d.staff.filter(x=>x.id===p.by||x.officer||x.role==='super_admin').map(x=>[x.id,x.name+' · '+money(balance(x.id))]):[['admin','School bank account']];
  const targets=months.filter(m=>m!==p.fee&&due(s,m)>=p.amount).map(m=>[m,m]);
  if(move&&!targets.length)return alert('No eligible destination month with sufficient due.');
- $('receiptPreview').insertAdjacentHTML('beforeend',card(move?'Change payment month':'Cancel incorrect payment',row(esc(s.name)+' · '+esc(p.fee),money(p.amount))+field('correctionReason','Reason')+(move?sel('correctionTarget','Correct month',targets):sel('correctionOwner','Balance to reverse (verify cash handover)',owners)+'<p class="muted">Use only when no money was actually received. If handed over, verify the ledger and choose the affected custodian. This does not issue a refund.</p>')+btn('Confirm correction',"submitCorrection('"+id+"',"+move+")")));
+ $('correctionForm')?.remove();
+ $('receiptPreview').insertAdjacentHTML('beforeend','<div id="correctionForm">'+card(move?'Change payment month':'Cancel incorrect payment',row(esc(s.name)+' · '+esc(p.fee),money(p.amount))+field('correctionReason','Reason')+(move?sel('correctionTarget','Correct month',targets):sel('correctionOwner','Balance to reverse (verify cash handover)',owners)+'<p class="muted">Use only when no money was actually received. If handed over, verify the ledger and choose the affected custodian. This does not issue a refund.</p>')+btn('Close',"document.getElementById('correctionForm').remove()")+btn('Confirm correction',"submitCorrection('"+id+"',"+move+")"))+'</div>');
+ $('correctionForm').scrollIntoView({block:'start',behavior:'smooth'});
+ $('correctionReason').focus({preventScroll:true});
 }
 function submitCorrection(id,move){
  if(!admin())return;
