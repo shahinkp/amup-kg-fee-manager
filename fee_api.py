@@ -150,6 +150,11 @@ def install(app,database,collection,authenticated):
                     for s in tq.where(filter=FieldFilter(field,'==',username)).stream(transaction=t): found[s.id]=s.to_dict()
                 tr=list(found.values())
             ex=[s.to_dict() for s in collection(db,'fee_expenses').stream(transaction=t)] if isadmin(u) else []
+            corrections=[]
+            for doc in collection(db,'fee_payment_corrections').stream(transaction=t):
+                item=doc.to_dict()
+                if isadmin(u) or item['original']['by']==username:
+                    corrections.append(dict(item,original=public_amounts([item['original']])[0],replacement=public_amounts([item['replacement']])[0] if item.get('replacement') else None))
             pp=[]; cc=[]; students=[]
             for s in ss:
                 pp.extend(public_amounts(s['payments']))
@@ -167,7 +172,7 @@ def install(app,database,collection,authenticated):
                 e=doc.to_dict()
                 # Staff retain access to their own enquiry receipts for reconciliation.
                 enquiries.append(dict(e,advances=public_amounts(e['advances']),refunds=public_amounts(e.get('refunds',[]))))
-            return {'enquiries':enquiries,'admissionDuty':duty_active(u),'admissionDutyYear':u.get('admission_duty_year'),'divisions':catalog,'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
+            return {'paymentCorrections':corrections,'enquiries':enquiries,'admissionDuty':duty_active(u),'admissionDutyYear':u.get('admission_duty_year'),'divisions':catalog,'years':{y:{k:v/100 for k,v in f.items()} for y,f in config['years'].items()},'dueDay':config['dueDay'],'staff':staff,'students':students,'payments':pp,'concessions':cc,'transfers':public_amounts(tr),'expenses':public_amounts(ex),'cash':cash,'actor':username,'isAdmin':isadmin(u)}
         return read(db.transaction(read_only=True))
 
     @app.post('/api/fee/command')
@@ -411,6 +416,48 @@ def install(app,database,collection,authenticated):
                 owner=username if mode=='Cash' else ADMIN
                 b=getcash(db,t,owner); b['balance' if mode=='Cash' else 'bank']+=total
                 put(r,s);put(ref(db,'cash',owner),b);result['rid']=rid
+            elif op in ('cancel_payment','move_payment'):
+                require(isadmin(current),'Only Super Admin can correct payments')
+                r,s=student()
+                pid=ident(a.get('id'))
+                p=next((x for x in s['payments'] if x['id']==pid),None)
+                require(p is not None,'Payment already corrected or not found',409)
+                require(p['rid'].startswith('R-'),'Booking advances require separate reconciliation',409)
+                reason=txt(a.get('reason'),300)
+                audit_id=uuid4().hex
+                audit={'id':audit_id,'sid':s['id'],'year':s['year'],'original':dict(p),'reason':reason,'by':username,'date':today(),'recordedAt':now(),'operation':op}
+                if op=='move_payment':
+                    target=a.get('fee')
+                    require(p['fee'] in MONTHS and target in MONTHS and target!=p['fee'] and target in s['fees'],'Select a different tuition month',400)
+                    require(s.get('status')!='Withdrawn','Withdrawn student requires manual reconciliation',409)
+                    require(p['amount']<=due(s,target),'Payment exceeds destination balance',409)
+                    replacement=dict(p,id=uuid4().hex,fee=target,rid='R-'+s['year']+'-'+uuid4().hex[:16])
+                    s['payments'].remove(p);s['payments'].append(replacement)
+                    audit['replacement']=replacement
+                    result['rid']=replacement['rid']
+                else:
+                    require(a.get('no_money_received') is True,'Confirm that no money was received; refunds are separate',400)
+                    owner=ident(a.get('owner'))
+                    if p['mode']=='Cash':
+                        # Cash handovers are pooled, not linked to individual receipts.
+                        # Only permit the collector or a reachable accepted recipient.
+                        reachable={p['by']}
+                        transfers=[doc.to_dict() for doc in collection(db,'fee_transfers').stream(transaction=t)]
+                        for tr in sorted(transfers,key=lambda x:x.get('resolvedAt','')):
+                            if tr['status']=='Accepted' and tr['from'] in reachable and tr.get('resolvedAt','')>=p.get('recordedAt',''):
+                                reachable.add(tr['to'])
+                        require(owner in reachable,'Select original collector or a confirmed handover recipient',409)
+                    else:
+                        require(owner==ADMIN,'Bank or UPI correction must use school account',400)
+                    b=getcash(db,t,owner)
+                    nc,nb=net_funds(b) if owner==ADMIN else (b['balance'],b['bank'])
+                    require(p['amount']<= (nc-b['reserved'] if p['mode']=='Cash' else nb),'Insufficient unreserved funds; reconcile handovers first',409)
+                    b['balance' if p['mode']=='Cash' else 'bank']-=p['amount']
+                    audit['owner']=owner
+                    s['payments'].remove(p)
+                    put(ref(db,'cash',owner),b)
+                create(ref(db,'payment_corrections',audit_id),audit)
+                put(r,s)
             elif op=='request_transfer':
                 require(not isadmin(current))
                 target=ident(a.get('to')); dest=get(staffref(db,target),t)
