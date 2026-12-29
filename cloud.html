@@ -194,6 +194,61 @@ function viewDivision(i){studentDivisionFilter=divisionOptions()[i]?.[0]||'';go(
 function assignTeacherDivision(){if(!confirm('Change this teacher’s assigned division?'))return;return mutate('assign_teacher',{year:yr(),username:v('assignTeacher'),division:v('assignDivision')})}
 function transferStudentDivision(){if(!confirm('Move this student to the selected division?'))return;return mutate('transfer_student',{sid:v('moveStudent'),division:v('moveDivision')})}
 
+
+const originalReceipts=receipts, originalShowReceipt=showReceipt;
+function correctionRows(id){return (d.paymentCorrections||[]).filter(c=>c.original.rid===id)}
+function correctionHistory(id){
+ return correctionRows(id).map(c=>row(esc(c.original.fee)+' · '+esc(c.operation==='move_payment'?'Moved to '+c.replacement.fee:'Cancelled')+'<div class="muted">'+esc(c.reason)+' · '+esc(c.date)+' · '+esc(c.by)+(c.owner?' · Balance: '+esc(c.owner):'')+'</div>',money(c.original.amount))).join('');
+}
+receipts=()=>{
+ const active=byYear(d.payments).filter(p=>admin()||p.by===d.actor), history=(d.paymentCorrections||[]).filter(c=>c.year===yr());
+ const ids=[...new Set([...active.map(p=>p.rid),...history.map(c=>c.original.rid)])].reverse();
+ return card('Payment receipts',field('receiptSearch','Search student / admission / receipt')+'<div id="receiptList">'+receiptList(ids)+'</div>')+'<div id="receiptPreview"></div>';
+};
+function receiptList(ids){
+ return ids.map(id=>{
+  const pp=d.payments.filter(p=>p.rid===id), cc=correctionRows(id), p=pp[0]||cc[0]?.original;
+  if(!p)return '';
+  const student=get(p.sid);
+  return '<div class="receipt-entry" data-search="'+esc((id+' '+(student?.name||'')+' '+(student?.adno||'')).toLowerCase())+'">'+row(esc(id)+'<div class="muted">'+esc(student?.name||'')+' · '+esc(p.date)+(cc.length?' · '+(pp.length?'Corrected':'Cancelled / replaced'):'')+'</div>',money(sum(pp.map(p=>p.amount)))+' '+btn('View', "showReceipt('"+id+"')"))+'</div>';
+ }).join('')||'No receipts';
+}
+document.addEventListener('input',e=>{if(e.target.id==='receiptSearch'){const q=e.target.value.trim().toLowerCase();document.querySelectorAll('.receipt-entry').forEach(el=>el.hidden=!el.dataset.search.includes(q))}});
+showReceipt=id=>{
+ const pp=d.payments.filter(p=>p.rid===id), cc=correctionRows(id);
+ if(!pp.length&&!cc.length)return;
+ if(pp.length){originalShowReceipt(id)}else{
+  const p=cc[0].original;
+  const html='<h3>A.M.U.P. SCHOOL PALLIKKAL</h3><h2>Cancelled / replaced receipt</h2><p>'+esc(id)+' · '+esc(get(p.sid)?.name||'')+'</p>'+correctionHistory(id)+'<p>Not valid as proof of payment.</p>';
+  $('receipt').innerHTML=html;
+  if($('receiptPreview'))$('receiptPreview').innerHTML=card('Receipt history',html+btn('Print / Save as PDF','window.print()'));
+ }
+ if(cc.length&&pp.length){
+  const warning='<h3>Corrected receipt — original total no longer valid</h3>'+correctionHistory(id);
+  $('receipt').insertAdjacentHTML('afterbegin',warning);
+  if($('receiptPreview'))$('receiptPreview').insertAdjacentHTML('afterbegin',warning);
+ }
+ if(admin()&&$('receiptPreview')&&pp.some(p=>p.rid.startsWith('R-'))){
+  $('receiptPreview').insertAdjacentHTML('beforeend',card('Super Admin · Payment correction',pp.map(p=>row(esc(p.fee)+' · '+money(p.amount),btn('Cancel entry',"correctPayment('"+p.id+"',false)")+(months.includes(p.fee)?btn('Change month',"correctPayment('"+p.id+"',true)"):''))).join('')));
+ }
+};
+function correctPayment(id,move){
+ if(!admin())return;
+ const p=d.payments.find(p=>p.id===id);if(!p)return;
+ const s=get(p.sid);
+ const owners=p.mode==='Cash'?d.staff.filter(x=>x.id===p.by||x.officer||x.role==='super_admin').map(x=>[x.id,x.name+' · '+money(balance(x.id))]):[['admin','School bank account']];
+ const targets=months.filter(m=>m!==p.fee&&due(s,m)>=p.amount).map(m=>[m,m]);
+ if(move&&!targets.length)return alert('No eligible destination month with sufficient due.');
+ $('receiptPreview').insertAdjacentHTML('beforeend',card(move?'Change payment month':'Cancel incorrect payment',row(esc(s.name)+' · '+esc(p.fee),money(p.amount))+field('correctionReason','Reason')+(move?sel('correctionTarget','Correct month',targets):sel('correctionOwner','Balance to reverse (verify cash handover)',owners)+'<p class="muted">Use only when no money was actually received. If handed over, verify the ledger and choose the affected custodian. This does not issue a refund.</p>')+btn('Confirm correction',"submitCorrection('"+id+"',"+move+")")));
+}
+function submitCorrection(id,move){
+ if(!admin())return;
+ const p=d.payments.find(p=>p.id===id);if(!p)return;
+ const reason=v('correctionReason').trim();if(!reason)return alert('Enter a reason.');
+ if(!confirm(move?'Move this payment without changing cash balance?':'Confirm NO money was received and reverse this incorrect collection?'))return;
+ return mutate(move?'move_payment':'cancel_payment',move?{sid:p.sid,id,reason,fee:v('correctionTarget')}:{sid:p.sid,id,reason,owner:v('correctionOwner'),no_money_received:true},r=>{go('Receipts');showReceipt(r.rid||p.rid)});
+}
+
 const baseRender=render;render=()=>{baseRender();if(pending)showRetry()};
 settings=()=>card('Secure staff accounts',btn('Manage staff accounts','openStaffPortal()')+'<p class="muted">Create staff accounts in the authenticated portal. No local role switching.</p>')+card('Academic year',field('ny','New year (YYYY-YY)','2027-28')+btn('Create academic year','newYear()'))+card('Fee structure · future admissions',Object.entries(d.years[yr()]).map(([k,n],i)=>field('setfee'+i,esc(k),n,'number')).join('')+btn('Save fee structure','saveFees()'))+card('Pending fee calculation','Includes the full current month in India time; later monthly fees are excluded. Unpaid admission and other one-time fees are included.')+card('Test data export',btn('Export test data','backup()')+'<p class="muted">No automatic migration or cloud restore. Do not import real school records.</p>');
 $('main').textContent='Loading authenticated cloud data…';loadCloud();
