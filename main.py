@@ -18,6 +18,7 @@ DATABASE = os.environ.get('FIRESTORE_DATABASE', '(default)')
 NAMESPACE = 'amup_staging_v1'
 COOKIE = '__Host-amup_session'
 SESSION_HOURS = 8
+REMEMBER_SESSION_HOURS = 7 * 24
 app = FastAPI(title='AMUP KG Cloud staging', docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -116,6 +117,7 @@ class Login(BaseModel):
     model_config = ConfigDict(extra='forbid')
     username: str = Field(min_length=3,max_length=40)
     password: str = Field(min_length=1,max_length=128)
+    remember_me: bool = False
 
 
 class StaffCreate(BaseModel):
@@ -184,8 +186,9 @@ def login(data: Login, response: Response):
     if not user.get('active') or not valid:
         raise HTTPException(401,'Invalid credentials')
     token = secrets.token_urlsafe(32)
-    collection(db,'sessions').document(token_digest(token)).create({'username':username,'expires':now+timedelta(hours=SESSION_HOURS),'version':user.get('session_version',0)})
-    response.set_cookie(COOKIE,token,secure=True,httponly=True,samesite='strict',path='/',max_age=SESSION_HOURS*3600)
+    session_hours = REMEMBER_SESSION_HOURS if data.remember_me else SESSION_HOURS
+    collection(db,'sessions').document(token_digest(token)).create({'username':username,'expires':now+timedelta(hours=session_hours),'version':user.get('session_version',0)})
+    response.set_cookie(COOKIE,token,secure=True,httponly=True,samesite='strict',path='/',max_age=session_hours*3600)
     return public_user(username,user)
 
 
