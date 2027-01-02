@@ -43,8 +43,8 @@ def normalize_username(value):
 
 
 def hash_password(password, salt=None):
-    if not 12 <= len(password) <= 128:
-        raise ValueError('Use a password of 12–128 characters.')
+    if not 8 <= len(password) <= 128:
+        raise ValueError('Use a password of 8–128 characters.')
     salt = salt or secrets.token_hex(16)
     key = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**15, r=8, p=1, maxmem=64*1024*1024)
     return {'salt': salt, 'password_hash': key.hex()}
@@ -124,7 +124,7 @@ class StaffCreate(BaseModel):
     model_config = ConfigDict(extra='forbid')
     username: str = Field(min_length=3,max_length=40)
     name: str = Field(min_length=1,max_length=100)
-    password: str = Field(min_length=12,max_length=128)
+    password: str = Field(min_length=8,max_length=128)
     role: Literal['teacher','officer','super_admin']
     teacher: bool = False
     officer: bool = False
